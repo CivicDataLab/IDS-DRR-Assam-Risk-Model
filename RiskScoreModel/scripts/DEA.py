@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 # -*- coding: utf-8 -*-
 # https://github.com/wurmen/DEA/tree/master/Functions/basic_DEA_data%26code
-from gurobipy import*
+import numpy as np
+from scipy.optimize import linprog
 from itertools import islice
 import csv
 import pandas as pd
-# TODO reading csv file including inputs and outputs for DMUs, transfered to 'dict' types for Linear Programming Modeling in Gurobi Software(package) 
+# TODO reading csv file including inputs and outputs for DMUs, transfered to 'dict' types for the DEA linear programs 
 def csv2dict(dea_data, in_range, out_range, assign=False):
     
     f=open(dea_data)
@@ -61,7 +62,7 @@ def csv2dict(dea_data, in_range, out_range, assign=False):
 
 
 # TODO reading csv file including inputs and outputs for DMUs if they are separated in different two files (one for inputs, another for outputs)
-# then, transfered to 'dict' types for Linear Programming Modeling in Gurobi Software(package)  
+# then, transfered to 'dict' types for the DEA linear programs  
 def csv2dict_sep(dea_data, vrange=[0,0], assign=False):
     
 #    The input and output data are separated into different files
@@ -92,396 +93,97 @@ def csv2dict_sep(dea_data, vrange=[0,0], assign=False):
 
 
 
-# TODO solve DEA_CRS models with LP technique by Gurobi Software (package) 
+# ----------------------------------------------------------------------
+# DEA models solved as linear programs with SciPy's HiGHS solver
+# (open source, no licence needed). Same formulations as the original
+# Gurobi code: https://github.com/wurmen/DEA
+# ----------------------------------------------------------------------
+
+def _to_matrices(DMU, X, Y):
+    Xm = np.array([X[k] for k in DMU], dtype=float)  # n x I
+    Ym = np.array([Y[k] for k in DMU], dtype=float)  # n x O
+    return Xm, Ym
+
+
+def _solve(c, A_ub, b_ub, A_eq, b_eq, bounds, r):
+    """Solve min c.x; return the objective, or NaN (with a message) if it fails."""
+    res = linprog(c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
+                  bounds=bounds, method="highs")
+    if res.status != 0:
+        print("LP failed for DMU %s: %s" % (r, res.message))
+        return np.nan
+    return res.fun
+
+
+def _primal(DMU, X, Y, orientation, vrs):
+    """Multiplier (primal) form. Variables: [v (I), u (O), free term (VRS only)]."""
+    Xm, Ym = _to_matrices(DMU, X, Y)
+    n, I = Xm.shape
+    O = Ym.shape[1]
+    extra = 1 if vrs else 0
+    bounds = [(0, None)] * (I + O) + [(-1000, None)] * extra
+    efficiencies = []
+
+    for idx, r in enumerate(DMU):
+        if orientation == "input":
+            # max u.Y_r - u0   s.t.  v.X_r = 1,  u.Y_k - v.X_k - u0 <= 0
+            c = np.concatenate([np.zeros(I), -Ym[idx], [1.0] * extra])
+            A_ub = np.hstack([-Xm, Ym, -np.ones((n, extra))])
+            A_eq = np.concatenate([Xm[idx], np.zeros(O), [0.0] * extra])[None, :]
+            obj = _solve(c, A_ub, np.zeros(n), A_eq, [1.0], bounds, r)
+            eff = -obj
+        else:
+            # min v.X_r + v0   s.t.  u.Y_r = 1,  v.X_k - u.Y_k + v0 >= 0
+            c = np.concatenate([Xm[idx], np.zeros(O), [1.0] * extra])
+            A_ub = np.hstack([-Xm, Ym, -np.ones((n, extra))])
+            A_eq = np.concatenate([np.zeros(I), Ym[idx], [0.0] * extra])[None, :]
+            obj = _solve(c, A_ub, np.zeros(n), A_eq, [1.0], bounds, r)
+            eff = 1 / obj
+        efficiencies.append(eff)
+
+    return pd.DataFrame({"DMU": DMU, "efficiency": efficiencies})
+
+
+def _dual(DMU, X, Y, orientation, vrs):
+    """Envelopment (dual) form. Variables: [lambda (n), theta]."""
+    Xm, Ym = _to_matrices(DMU, X, Y)
+    n, I = Xm.shape
+    O = Ym.shape[1]
+    bounds = [(0, None)] * n + [(-1000, None)]
+    A_eq = np.concatenate([np.ones(n), [0.0]])[None, :] if vrs else None
+    b_eq = [1.0] if vrs else None
+    efficiencies = []
+
+    for idx, r in enumerate(DMU):
+        if orientation == "input":
+            # min theta  s.t.  sum lambda_k X_ki <= theta X_ri,  sum lambda_k Y_kj >= Y_rj
+            c = np.concatenate([np.zeros(n), [1.0]])
+            A_ub = np.vstack([np.hstack([Xm.T, -Xm[idx][:, None]]),
+                              np.hstack([-Ym.T, np.zeros((O, 1))])])
+            b_ub = np.concatenate([np.zeros(I), -Ym[idx]])
+            eff = _solve(c, A_ub, b_ub, A_eq, b_eq, bounds, r)
+        else:
+            # max theta  s.t.  sum lambda_k Y_kj >= theta Y_rj,  sum lambda_k X_ki <= X_ri
+            c = np.concatenate([np.zeros(n), [-1.0]])
+            A_ub = np.vstack([np.hstack([-Ym.T, Ym[idx][:, None]]),
+                              np.hstack([Xm.T, np.zeros((I, 1))])])
+            b_ub = np.concatenate([np.zeros(O), Xm[idx]])
+            obj = _solve(c, A_ub, b_ub, A_eq, b_eq, bounds, r)
+            eff = 1 / -obj
+        efficiencies.append(eff)
+
+    return pd.DataFrame({"DMU": DMU, "efficiency": efficiencies})
+
+
 def CRS(DMU, X, Y, orientation, dual):
+    """Constant returns to scale DEA. Returns a DataFrame with columns DMU, efficiency."""
+    if dual:
+        return _dual(DMU, X, Y, orientation, vrs=False)
+    return _primal(DMU, X, Y, orientation, vrs=False)
 
-    I=len(X[DMU[0]])
-    O=len(Y[DMU[0]])   
-    E={}# Efficiency    
-    efficiencies = []
-    DMUs = []
-    if (orientation=='input' and dual==False):
-        
-        for r in DMU:
-            try:    
-                # The decision variables                            
-                v,u={},{}
-                
-                # Initialize LP model
-                m=Model("CRS_model")
-                m.setParam('OutputFlag', 0) # Muting the optimize function
-                
-                # Add decision variables
-                for i in range(I):
-                    v[r,i]=m.addVar(vtype=GRB.CONTINUOUS,name="v_%s%d"%(r,i))
-                
-                for j in range(O):
-                    u[r,j]=m.addVar(vtype=GRB.CONTINUOUS,name="u_%s%d"%(r,j))
-                
-                m.update()
-                
-                # Add objective function 
-                m.setObjective(quicksum(u[r,j]*Y[r][j] for j in range(O)),GRB.MAXIMIZE)
-                
-                # Add constraints
-                m.addConstr(quicksum(v[r,i]*X[r][i] for i in range(I))==1)
-                for k in DMU:
-                    m.addConstr(quicksum(u[r,j]*Y[k][j] for j in range(O))-quicksum(v[r,i]*X[k][i] for i in range(I))<=0)
-                
-                # Start optimize the formulation
-                m.optimize()
-                
-                # Store the result
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,m.objVal)
-                efficiencies.append(m.objVal)
-                DMUs.append(r)
-                
-            except GurobiError:
-            	print ('GurobiError reported')
-                
-            # Print result    
-            #print (E[r])
 
-        
-        df = pd.DataFrame([DMU,efficiencies]).T
-        df.columns = ['DMU', 'efficiency']
-
-        return df
-
-    elif (orientation=='input' and dual==True):                
-        # TODO solve dual of input-oriented CRS DEA model with LP technique by Gurobi Software (package)                     
-        for r in DMU:
-            try:        
-                
-                # The decision variables
-                theta,λ={},{}
-            
-                # Initialize LP model
-                m=Model("Dual_of_CRS_model")
-                m.setParam('OutputFlag',False)  # Muting the optimize function
-                
-                # Add decision variables
-                for k in DMU:
-                    λ[k]=m.addVar(vtype=GRB.CONTINUOUS,name="λ_%s"%k)
-                theta[r]=m.addVar(vtype=GRB.CONTINUOUS,lb=-1000,name="theta_%s"%r)    
-               
-                m.update()
-                
-                # Add objective function
-                m.setObjective(theta[r],GRB.MINIMIZE)
-                
-                # Add constraints
-                for i in range(I):
-                    m.addConstr(quicksum(λ[k]*X[k][i] for k in DMU)<= theta[r]*X[r][i])
-                for j in range(O):
-                    m.addConstr(quicksum(λ[k]*Y[k][j] for k in DMU)>= Y[r][j])
-                
-                # Start optimize the formulation 
-                m.optimize()
-                
-                # Store the result
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,m.objVal)
-                
-    #            for c in m.getConstrs():
-    #                print ("The slack value of %s : %g"%(c.constrName,c.Slack))
-    #            print(m.getAttr('slack', m.getConstrs()))
-    #            print(m.getAttr('x', m.getVars()))
-            
-            except GurobiError:
-            	print ('GurobiError reported')
-            
-            # Print efficiency
-            print (E[r])        
-    elif(orientation=='output' and dual==False):        
-    # TODO solve output-oriented DEA_CRS  model with LP technique by Gurobi Software (package) 
-        for r in DMU:
-            try:    
-                # The decision variables                            
-                v,u={},{}
-                
-                # Initialize LP model
-                m=Model("CRS_model")
-                m.setParam('OutputFlag', 0) # Muting the optimize function
-                
-                # Add decision variables
-                for i in range(I):
-                    v[r,i]=m.addVar(vtype=GRB.CONTINUOUS,name="v_%s%d"%(r,i))
-                
-                for j in range(O):
-                    u[r,j]=m.addVar(vtype=GRB.CONTINUOUS,name="u_%s%d"%(r,j))
-                
-                m.update()
-                
-                # Add objective function 
-                m.setObjective(quicksum(v[r,i]*X[r][i] for i in range(I)),GRB.MINIMIZE)
-                
-                # Add constraints
-                m.addConstr(quicksum(u[r,j]*Y[r][j] for j in range(O))==1)
-                for k in DMU:
-                    m.addConstr(quicksum(v[r,i]*X[k][i] for i in range(I))-quicksum(u[r,j]*Y[k][j] for j in range(O))>=0)
-                
-                # Start optimize the formulation
-                m.optimize()
-                
-                # Store the result
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,1/m.objVal)
-                
-            except GurobiError:
-            	print ('GurobiError reported')
-                
-            # Print result    
-            print (E[r])
-    elif(orientation=='output' and dual==True):  
-        # TODO solve dual of output-oriented CRS DEA model with LP technique by Gurobi Software (package)                     
-        for r in DMU:
-            try:        
-                
-                # The decision variables
-                theta, λ={}, {}
-            
-                # Initialize LP model
-                m=Model("Dual_of_CRS_model")
-                m.setParam('OutputFlag',False)  # Muting the optimize function
-                
-                # Add decision variables
-                for k in DMU:
-                    λ[k]=m.addVar(vtype=GRB.CONTINUOUS,name="λ_%s"%k)
-                theta[r]=m.addVar(vtype=GRB.CONTINUOUS,lb=-1000,name="theta_%s"%r)    
-               
-                m.update()
-                
-                # Add objective function
-                m.setObjective(theta[r],GRB.MAXIMIZE)
-                
-                # Add constraints
-                for j in range(O):
-                    m.addConstr(quicksum(λ[k]*Y[k][j] for k in DMU)>= theta[r]*Y[r][j])
-                for i in range(I):
-                    m.addConstr(quicksum(λ[k]*X[k][i] for k in DMU)<= X[r][i])
-                
-                # Start optimize the formulation 
-                m.optimize()
-                
-                # Store the result
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,1/m.objVal)
-                
-#                for c in m.getConstrs():
-#                    print ("The slack value of %s : %g"%(c.constrName,c.Slack))
-#                print(m.getAttr('slack', m.getConstrs()))
-#                print(m.getAttr('x', λ))
-            
-            except GurobiError:
-            	print ('GurobiError reported')
-            
-            # Print efficiency
-            print (E[r])        
-        
-        
-# TODO solve DEA_VRS models with LP technique by Gurobi Software (package)       
 def VRS(DMU, X, Y, orientation, dual):
-    
-    I=len(X[DMU[0]])
-    O=len(Y[DMU[0]])    
-    efficiencies = []
-    DMUs = []
-    E={}  
-    u0_v={}
-    
-    if(orientation=="input" and dual==False):
-        
-        for r in DMU:
-            try:
-             
-                
-                # Initialize LP model
-                m=Model("VRS_model")
-                m.setParam('OutputFlag',0) # Muting the optimize function 
-                
-                # The decision variable
-                v,u,u0={},{},{}
-                
-                # Add decision variables
-                for i in range(I):
-                    v[r,i]=m.addVar(vtype=GRB.CONTINUOUS,name="v_%s%d"%(r,i))
-                
-                for j in range(O):
-                    u[r,j]=m.addVar(vtype=GRB.CONTINUOUS,name="u_%s%d"%(r,j))
-                u0[r]=m.addVar(lb=-1000,vtype=GRB.CONTINUOUS,name="u0_%s"%r)
-                
-                
-                m.update()
-                
-                # Add objective function
-                m.setObjective(quicksum(u[r,j]*Y[r][j] for j in range(O))-u0[r],GRB.MAXIMIZE)
-                
-                # Add constraints
-                m.addConstr(quicksum(v[r,i]*X[r][i] for i in range(I))==1)
-                for k in DMU:
-                    m.addConstr(quicksum(u[r,j]*Y[k][j] for j in range(O))-quicksum(v[r,i]*X[k][i] for i in range(I))-u0[r] <=0)
-                
-                m.optimize()
-                
-                # Print efficiency            
-                #E[r]="The efficiency of DMU %s:%0.3f"%(r,m.objVal)
-
-                efficiencies.append(m.objVal)
-                DMUs.append(r)
-                
-                #print (E[r])
-    #            if RTS_check==True:
-    #                u0_v[r]='%s = %0.3f'%(u0[r].varName,u0[r].X)
-    #                print(u0_v[r])
-    
-            except GurobiError:
-            	print ('GurobiError reported')
-
-        df = pd.DataFrame([DMU,efficiencies]).T
-        df.columns = ['DMU', 'efficiency']
-
-        return df
-
-
-    elif(orientation=="input" and dual==True):
-        # TODO solve dual of input-oriented VRS DEA model with LP technique by Gurobi Software (package)         
-        for r in DMU:
-            try:        
-                
-                # The decision variables
-                theta, λ={}, {}
-            
-                # Initialize LP model
-                m=Model("Dual_of_CRS_model")
-                m.setParam('OutputFlag',False)  # Muting the optimize function
-                
-                # Add decision variables
-                for k in DMU:
-                    λ[k]=m.addVar(vtype=GRB.CONTINUOUS,name="λ_%s"%k)
-                theta[r]=m.addVar(vtype=GRB.CONTINUOUS,lb=-1000,name="theta_%s"%r)    
-               
-                m.update()
-                
-                # Add objective function
-                m.setObjective(theta[r],GRB.MINIMIZE)
-                
-                # Add constraints
-                for i in range(I):
-                    m.addConstr(quicksum(λ[k]*X[k][i] for k in DMU)<= theta[r]*X[r][i])
-                for j in range(O):
-                    m.addConstr(quicksum(λ[k]*Y[k][j] for k in DMU)>= Y[r][j])
-                m.addConstr(quicksum(λ[k] for k in DMU)==1,name='sum of λ')
-                
-                # Start optimize the formulation 
-                m.optimize()
-                
-                # Store the result
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,m.objVal)
-                val=m.getAttr('X',λ)
-    #            for c in m.getConstrs():
-    #                print ("The slack value of %s : %g"%(c.constrName,c.Slack))
-    #            print(m.getAttr('slack', m.getConstrs()))
-    #            print(m.getAttr('x', m.getVars()))
-            
-            except GurobiError:
-            	print ('GurobiError reported')
-            
-            # Print efficiency
-            print (E[r]) 
-        
-
-    # TODO solve output-oriented DEA_VRS model with LP technique by Gurobi Software (package)       
-    elif(orientation=="output" and dual==False):        
-        v0_v={}
-        
-        
-        for r in DMU:
-            try:
-             
-                
-                # Initialize LP model
-                m=Model("VRS_output_model")
-                m.setParam('OutputFlag',0) # Muting the optimize function 
-                
-                # The decision variable
-                v,u,v0={},{},{}
-                
-                # Add decision variables
-                for i in range(I):
-                    v[r,i]=m.addVar(vtype=GRB.CONTINUOUS,name="v_%s%d"%(r,i))
-                
-                for j in range(O):
-                    u[r,j]=m.addVar(vtype=GRB.CONTINUOUS,name="u_%s%d"%(r,j))
-                v0[r]=m.addVar(lb=-1000,vtype=GRB.CONTINUOUS,name="v0_%s"%r)
-                
-                
-                m.update()
-                
-                # Add objective function
-                m.setObjective(quicksum(v[r,i]*X[r][i] for i in range(I))+v0[r],GRB.MINIMIZE)
-                
-                # Add constraints
-                m.addConstr(quicksum(u[r,j]*Y[r][j] for j in range(O))==1)
-                for k in DMU:
-                    m.addConstr(quicksum(v[r,i]*X[k][i] for i in range(I))-quicksum(u[r,j]*Y[k][j] for j in range(O))+v0[r] >=0)
-                
-                m.optimize()
-                
-                # Print efficiency            
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,1/m.objVal)
-                
-                print (E[r])
-#                if RTS_check==True:            
-#                    v0_v[r]='%s = %0.3f'%(v0[r].varName,v0[r].X)
-#                    print(v0_v[r])
-        
-            except GurobiError:
-            	print ('GurobiError reported')
-
-    elif(orientation=="output" and dual==True):
-        # TODO solve dual of output-oriented VRS DEA model with LP technique by Gurobi Software (package)      
-        for r in DMU:
-            try:        
-                
-                # The decision variables
-                theta, λ={}, {}
-            
-                # Initialize LP model
-                m=Model("Dual_of_output-oriented_VRS_model")
-                m.setParam('OutputFlag',False)  # Muting the optimize function
-                
-                # Add decision variables
-                for k in DMU:
-                    λ[k]=m.addVar(vtype=GRB.CONTINUOUS,name="λ_%s"%k)
-                theta[r]=m.addVar(vtype=GRB.CONTINUOUS,lb=-1000,name="theta_%s"%r)    
-               
-                m.update()
-                
-                # Add objective function
-                m.setObjective(theta[r],GRB.MAXIMIZE)
-                
-                # Add constraints
-                for j in range(O):
-                    m.addConstr(quicksum(λ[k]*Y[k][j] for k in DMU)>= theta[r]*Y[r][j])
-                for i in range(I):
-                    m.addConstr(quicksum(λ[k]*X[k][i] for k in DMU)<= X[r][i])
-                m.addConstr(quicksum(λ[k] for k in DMU)==1,name='sum of λ')
-                
-                # Start optimize the formulation 
-                m.optimize()
-                
-                # Store the result
-                E[r]="The efficiency of DMU %s:%0.3f"%(r,1/m.objVal)
-                
-        #        for c in m.getConstrs():
-        #            print ("The slack value of %s : %g"%(c.constrName,c.Slack))
-        #        print(m.getAttr('slack', m.getConstrs()))
-        #        print(m.getAttr('x', λ))
-            
-            except GurobiError:
-            	print ('GurobiError reported')
-            
-            # Print efficiency
-            print (E[r]) 
-        
-
-    
-    
+    """Variable returns to scale DEA. Returns a DataFrame with columns DMU, efficiency."""
+    if dual:
+        return _dual(DMU, X, Y, orientation, vrs=True)
+    return _primal(DMU, X, Y, orientation, vrs=True)
